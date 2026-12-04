@@ -1,0 +1,247 @@
+diff --git a/es-app/CMakeLists.txt b/es-app/CMakeLists.txt
+index e61e92c5b5b8004b7f3378528908b3232f26f07d..0b98accc88422516e4cba1841a142b4d6df9cbe0 100644
+--- a/es-app/CMakeLists.txt
++++ b/es-app/CMakeLists.txt
+@@ -32,6 +32,7 @@ set(ES_HEADERS
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiVideoScreensaverOptions.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiSlideshowScreensaverOptions.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiMenu.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiQuickMenu.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiSettings.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiScraperMulti.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiScraperStart.h
+@@ -95,6 +96,7 @@ set(ES_SOURCES
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiVideoScreensaverOptions.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiSlideshowScreensaverOptions.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiMenu.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiQuickMenu.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiSettings.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiScraperMulti.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiScraperStart.cpp
+diff --git a/es-app/src/guis/GuiQuickMenu.cpp b/es-app/src/guis/GuiQuickMenu.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f90ea1dc8c22477977961ac3cf0a55cb66da53a
+--- /dev/null
++++ b/es-app/src/guis/GuiQuickMenu.cpp
+@@ -0,0 +1,78 @@
++#include "guis/GuiQuickMenu.h"
++
++#include "SystemData.h"
++#include "renderers/Renderer.h"
++#include "views/ViewController.h"
++
++GuiQuickMenu::GuiQuickMenu(Window* window)
++	: MenuComponent(window, _("QUICK ACCESS"))
++{
++	addEntry(_("HOME"), false, [this] { navigateHome(); });
++	addEntry(_("LIBRARY"), false, [this] { navigateLibrary(); });
++	const std::function<void()> placeholder = [] {};
++	addEntry(_("PERFORMANCE  (COMING SOON)"), false, placeholder);
++	addEntry(_("CONTROLS  (COMING SOON)"), false, placeholder);
++	addEntry(_("SYSTEM SETTINGS  (COMING SOON)"), false, placeholder);
++	addEntry(_("SYSTEM TOOLS  (COMING SOON)"), false, placeholder);
++	addEntry(_("POWER  (COMING SOON)"), false, placeholder);
++
++	// Renderer dimensions are the frontend's logical dimensions, including
++	// the existing rotation handling on small-screen devices.
++	const float width = Renderer::getScreenWidth() * 0.38f;
++	const float height = Renderer::getScreenHeight() * 0.90f;
++	setSize(width, height);
++	setPosition(0.0f, (Renderer::getScreenHeight() - height) * 0.5f);
++}
++
++bool GuiQuickMenu::input(InputConfig* config, Input input)
++{
++	if (config->isMappedTo(BUTTON_BACK, input) && input.value != 0)
++	{
++		delete this;
++		return true;
++	}
++
++	// Children provide the normal EmulationStation up/down and accept-button
++	// behavior. Consume anything else so the library never receives it.
++	GuiComponent::input(config, input);
++	return true;
++}
++
++std::vector<HelpPrompt> GuiQuickMenu::getHelpPrompts()
++{
++	auto prompts = MenuComponent::getHelpPrompts();
++	prompts.push_back(HelpPrompt(BUTTON_BACK, _("CLOSE")));
++	return prompts;
++}
++
++void GuiQuickMenu::closeAndRun(const std::function<void()>& action)
++{
++	const std::function<void()> callback = action;
++	delete this;
++	callback();
++}
++
++void GuiQuickMenu::navigateHome()
++{
++	ViewController* viewController = ViewController::get();
++	closeAndRun([viewController] { viewController->goToStart(true); });
++}
++
++void GuiQuickMenu::navigateLibrary()
++{
++	SystemData* allGames = nullptr;
++	for (auto system : SystemData::sSystemVector)
++	{
++		if (system->isCollection() && system->getName() == "all" && system->isVisible())
++		{
++			allGames = system;
++			break;
++		}
++	}
++
++	if (allGames == nullptr)
++		return;
++
++	ViewController* viewController = ViewController::get();
++	closeAndRun([viewController, allGames] { viewController->goToGameList(allGames, true); });
++}
+diff --git a/es-app/src/guis/GuiQuickMenu.h b/es-app/src/guis/GuiQuickMenu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e13e6685b44f322f2c1b9c94f66d1d1a79163e8b
+--- /dev/null
++++ b/es-app/src/guis/GuiQuickMenu.h
+@@ -0,0 +1,21 @@
++#pragma once
++#ifndef ES_APP_GUIS_GUI_QUICK_MENU_H
++#define ES_APP_GUIS_GUI_QUICK_MENU_H
++
++#include <functional>
++#include "components/MenuComponent.h"
++
++class GuiQuickMenu : public MenuComponent
++{
++public:
++	GuiQuickMenu(Window* window);
++	bool input(InputConfig* config, Input input) override;
++	std::vector<HelpPrompt> getHelpPrompts() override;
++
++private:
++	void navigateHome();
++	void navigateLibrary();
++	void closeAndRun(const std::function<void()>& action);
++};
++
++#endif // ES_APP_GUIS_GUI_QUICK_MENU_H
+diff --git a/es-app/src/main.cpp b/es-app/src/main.cpp
+index 45552901067c93742c3445e35aaa7c73c9686d30..eef2ed643ac618287742c8d0382e3015fc845faf 100644
+--- a/es-app/src/main.cpp
++++ b/es-app/src/main.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "guis/GuiDetectDevice.h"
+ #include "guis/GuiMsgBox.h"
++#include "guis/GuiQuickMenu.h"
+ #include "utils/FileSystemUtil.h"
+ #include "views/ViewController.h"
+ #include "CollectionSystemManager.h"
+@@ -487,6 +488,10 @@ int main(int argc, char* argv[])
+ 	VideoVlcComponent::init();
+ 	MameNames::init();
+ 	window.pushGui(ViewController::get());
++	window.setQuickMenuCallback([&window] {
++		if (window.peekGui() == ViewController::get())
++			window.pushGui(new GuiQuickMenu(&window));
++	});
+ 
+ 	TextureData::OPTIMIZEVRAM = Settings::getInstance()->getBool("OptimizeVRAM");
+ 	GuiComponent::ALLOWANIMATIONS = Settings::getInstance()->getString("TransitionStyle") != "instant";
+diff --git a/es-core/src/Window.cpp b/es-core/src/Window.cpp
+index 5934279ab22bc82b0b01d16e797ee8554e9d3475..0ab040cabf96cef185830e0c2ea050af1ffc9d03 100644
+--- a/es-core/src/Window.cpp
++++ b/es-core/src/Window.cpp
+@@ -23,7 +23,8 @@
+ 
+ Window::Window() : mNormalizeNextUpdate(false), mFrameTimeElapsed(0), mFrameCountElapsed(0), mAverageDeltaTime(10),
+   mAllowSleep(true), mSleeping(false), mTimeSinceLastInput(0), mScreenSaver(NULL), mRenderScreenSaver(false), mInfoPopup(NULL), mClockElapsed(0),
+-  mIgnoreKeys(false)// batocera
++  mIgnoreKeys(false),// batocera
++  mHomeButtonHeld(false), mHomeQuickMenuOpened(false), mHomeButtonHoldTime(0)
+ {	
+ 	mHelp = new HelpComponent(this);
+ 	mBackgroundOverlay = new ImageComponent(this);	
+@@ -232,6 +233,33 @@ void Window::input(InputConfig* config, Input input)
+ 	if (cancelScreenSaver())
+ 		return;
+ 
++	// The physical Home button is SDL joystick button 10 on the verified
++	// internal controller. Keep the match tied to its device GUID and name so
++	// other controllers' button 10 mappings are unaffected.
++	const bool internalHomeButton =
++		config->getDeviceGUIDString() == "1900a4dd726b333536322d6a6f797300" &&
++		config->getDeviceName() == "rk3562-joystick" &&
++		input.type == TYPE_BUTTON && input.id == 10;
++	if (internalHomeButton && (mHomeButtonHeld || mQuickMenuCallback))
++	{
++		if (input.value != 0)
++		{
++			if (!mHomeButtonHeld)
++			{
++				mHomeButtonHeld = true;
++				mHomeQuickMenuOpened = false;
++				mHomeButtonHoldTime = 0;
++			}
++		}
++		else
++		{
++			mHomeButtonHeld = false;
++			mHomeQuickMenuOpened = false;
++			mHomeButtonHoldTime = 0;
++		}
++		return;
++	}
++
+ 	if(config->getDeviceId() == DEVICE_KEYBOARD && input.value && input.id == SDLK_g && SDL_GetModState() & KMOD_LCTRL/* && Settings::getInstance()->getBool("Debug")*/)
+ 	{
+ 		// toggle debug grid with Ctrl-G
+@@ -261,6 +289,17 @@ void Window::update(int deltaTime)
+ 	processPostedFunctions();
+ 	processNotificationMessages();
+ 
++	if (mHomeButtonHeld && !mHomeQuickMenuOpened)
++	{
++		mHomeButtonHoldTime += std::max(0, deltaTime);
++		if (mHomeButtonHoldTime >= 800)
++		{
++			mHomeQuickMenuOpened = true;
++			if (mQuickMenuCallback)
++				mQuickMenuCallback();
++		}
++	}
++
+ 	if(mNormalizeNextUpdate)
+ 	{
+ 		mNormalizeNextUpdate = false;
+diff --git a/es-core/src/Window.h b/es-core/src/Window.h
+index 2f663d7213fbc4ec3a8b1257e3c6c58047e8667a..cf7ea17fb1dcdbc17b4fa9936d9be706c61b5ad1 100644
+--- a/es-core/src/Window.h
++++ b/es-core/src/Window.h
+@@ -65,6 +65,7 @@ public:
+ 	void input(InputConfig* config, Input input);
+ 	void update(int deltaTime);
+ 	void render();
++	void setQuickMenuCallback(const std::function<void()>& callback) { mQuickMenuCallback = callback; }
+ 
+ 	bool init(bool initRenderer = true, bool initInputManager = true);
+ 	void deinit(bool deinitRenderer = true);
+@@ -160,6 +161,14 @@ private:
+ 	bool mRenderedHelpPrompts;
+ 
+ 	bool mIgnoreKeys;
++
++	// The internal RG52 controller's guide/Home button is deliberately handled
++	// here rather than added to the persistent input map. A short press remains
++	// unmapped; a long press opens the frontend Quick Menu.
++	bool mHomeButtonHeld;
++	bool mHomeQuickMenuOpened;
++	int mHomeButtonHoldTime;
++	std::function<void()> mQuickMenuCallback;
+ };
+ 
+ #endif // ES_CORE_WINDOW_H

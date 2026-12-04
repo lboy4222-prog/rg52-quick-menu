@@ -1,0 +1,440 @@
+diff --git a/es-app/CMakeLists.txt b/es-app/CMakeLists.txt
+index 0b98accc88422516e4cba1841a142b4d6df9cbe0..2df07f973b6dc12ca3f7c991891ef5f2db4e4e01 100644
+--- a/es-app/CMakeLists.txt
++++ b/es-app/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ project("emulationstation")
+ 
+ set(ES_HEADERS
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/RG52SessionRegistry.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/EmulationStation.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/FileData.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/FileSorts.h
+@@ -66,6 +67,7 @@ set(ES_HEADERS
+ )
+ 
+ set(ES_SOURCES
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/RG52SessionRegistry.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/FileData.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/FileSorts.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp
+diff --git a/es-app/src/FileData.cpp b/es-app/src/FileData.cpp
+index a08d27171883164e2ef997cbfbed72d6ebd56eee..2cc0fdbc67383f449ca54cb60cb1efed1503e434 100644
+--- a/es-app/src/FileData.cpp
++++ b/es-app/src/FileData.cpp
+@@ -1,5 +1,6 @@
+ #include <string>
+ #include "FileData.h"
++#include "RG52SessionRegistry.h"
+ 
+ #include "utils/FileSystemUtil.h"
+ #include "utils/StringUtil.h"
+@@ -19,6 +20,7 @@
+ #include <assert.h>
+ #include "Gamelist.h"
+ #include <algorithm>
++#include <vector>
+ 
+ FileData::FileData(FileType type, const std::string& path, SystemData* system)
+ 	: mType(type), mSystem(system), mParent(NULL), mMetadata(type == GAME ? GAME_METADATA : FOLDER_METADATA) // metadata is REALLY set in the constructor!
+@@ -339,11 +341,22 @@ void FileData::launchGame(Window* window)
+ 	    saveToGamelistRecovery(gameToUpdate);
+     }
+ 
++	std::vector<int> platformIds;
++	for (auto platformId : getSystemEnvData()->mPlatformIds)
++		platformIds.push_back(static_cast<int>(platformId));
++	const std::string sessionGameIdentity = getSystemName() + ":" +
++		Utils::FileSystem::getPreferredPath(getPath());
++	const RG52SessionRegistry::SessionRecord sessionRecord = RG52SessionRegistry::makeSessionRecord(
++		getSystemName(), sessionGameIdentity, getName(), platformIds, emulator, core, command);
++	RG52SessionRegistry::publishLaunching(sessionRecord);
++
+ 	Scripting::fireEvent("game-start", rom, basename);
+ 
+ 	LOG(LogInfo) << "	" << command;
+ 
++	RG52SessionRegistry::publishCommandRunning(sessionRecord);
+ 	int exitCode = runSystemCommand(command, getDisplayName(), hideWindow ? NULL : window);
++	RG52SessionRegistry::publishReturning(sessionRecord, exitCode);
+ 	if (exitCode != 0)
+ 	{
+ 		LOG(LogWarning) << "...launch terminated with nonzero exit code " << exitCode << "!";
+@@ -375,6 +388,8 @@ void FileData::launchGame(Window* window)
+ 	// music
+ 	if (Settings::getInstance()->getBool("audio.bgmusic"))
+ 		AudioManager::getInstance()->playRandomMusic();
++
++	RG52SessionRegistry::publishFrontendAfterSession();
+ }
+ 
+ CollectionFileData::CollectionFileData(FileData* file, SystemData* system)
+diff --git a/es-app/src/RG52SessionRegistry.cpp b/es-app/src/RG52SessionRegistry.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..07002340fe3019522298c6b0e1ea35c4c06fe2ab
+--- /dev/null
++++ b/es-app/src/RG52SessionRegistry.cpp
+@@ -0,0 +1,298 @@
++#include "RG52SessionRegistry.h"
++
++#include "Log.h"
++#include "scrapers/md5.h"
++
++#include <rapidjson/stringbuffer.h>
++#include <rapidjson/writer.h>
++
++#include <cerrno>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++
++#ifdef __linux__
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <time.h>
++#include <unistd.h>
++#endif
++
++namespace RG52SessionRegistry
++{
++namespace
++{
++const char* const SESSION_DIRECTORY = "/run/rg52-session";
++const char* const SESSION_FILE = "session.json";
++const unsigned int FRONTEND_UID = 1000;
++
++std::string readFirstLine(const char* path)
++{
++	std::ifstream file(path);
++	std::string line;
++	if (file && std::getline(file, line))
++	{
++		while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
++			line.pop_back();
++	}
++	return line;
++}
++
++bool readFrontendStartTicks(unsigned long long& startTicks)
++{
++#ifdef __linux__
++	const std::string stat = readFirstLine("/proc/self/stat");
++	const size_t closeParen = stat.rfind(')');
++	if (closeParen == std::string::npos || closeParen + 2 >= stat.size())
++		return false;
++
++	std::istringstream fields(stat.substr(closeParen + 2));
++	std::string field;
++	for (int index = 0; index <= 19; ++index)
++	{
++		if (!(fields >> field))
++			return false;
++		if (index == 19)
++		{
++			try
++			{
++				startTicks = std::stoull(field);
++			}
++			catch (...)
++			{
++				return false;
++			}
++		}
++	}
++	return true;
++#else
++	startTicks = 0;
++	return false;
++#endif
++}
++
++unsigned long long monotonicTimeNs()
++{
++#ifdef __linux__
++	struct timespec now;
++	if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
++		return static_cast<unsigned long long>(now.tv_sec) * 1000000000ULL + now.tv_nsec;
++#endif
++	return 0;
++}
++
++void writeJsonString(rapidjson::Writer<rapidjson::StringBuffer>& writer,
++	const char* key, const std::string& value)
++{
++	writer.Key(key);
++	writer.String(value.c_str(), static_cast<rapidjson::SizeType>(value.size()));
++}
++
++std::string serialize(const SessionRecord& record, const std::string& state,
++	int commandStatus, bool includeSession)
++{
++	rapidjson::StringBuffer buffer;
++	rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
++	writer.StartObject();
++	writer.Key("schema_version"); writer.Int(1);
++	writeJsonString(writer, "state", state);
++	writeJsonString(writer, "session_id", record.sessionId);
++	writeJsonString(writer, "boot_id", record.bootId);
++	writer.Key("transition_monotonic_ns"); writer.Uint64(monotonicTimeNs());
++	writer.Key("frontend_pid"); writer.Int(record.frontendPid);
++	writer.Key("frontend_start_ticks"); writer.Uint64(record.frontendStartTicks);
++	if (includeSession)
++	{
++		writeJsonString(writer, "source_system", record.sourceSystem);
++		writeJsonString(writer, "game_identity", record.gameIdentity);
++		writeJsonString(writer, "game_name", record.gameName);
++		writer.Key("platform_ids"); writer.StartArray();
++		for (auto platformId : record.platformIds)
++			writer.Int(platformId);
++		writer.EndArray();
++		writeJsonString(writer, "emulator", record.emulator);
++		writeJsonString(writer, "core", record.core);
++		writeJsonString(writer, "backend", record.backend);
++		writeJsonString(writer, "backend_kind", record.backendKind);
++		writeJsonString(writer, "command_digest", record.commandDigest);
++	}
++	if (state == "returning")
++	{
++		writer.Key("command_status"); writer.Int(commandStatus);
++	}
++	writer.EndObject();
++	return std::string(buffer.GetString(), buffer.GetSize());
++}
++
++#ifdef __linux__
++bool validSessionDirectory(int directoryFd)
++{
++	struct stat info;
++	if (fstat(directoryFd, &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != FRONTEND_UID ||
++	    (info.st_mode & 0777) != 0700 || geteuid() != FRONTEND_UID)
++		return false;
++	return true;
++}
++
++void removeOldRecord(int directoryFd)
++{
++	if (directoryFd >= 0 && validSessionDirectory(directoryFd))
++	{
++		unlinkat(directoryFd, SESSION_FILE, 0);
++		fsync(directoryFd);
++	}
++}
++
++bool writeAll(int fd, const std::string& data)
++{
++	size_t offset = 0;
++	while (offset < data.size())
++	{
++		const ssize_t written = write(fd, data.data() + offset, data.size() - offset);
++		if (written < 0 && errno == EINTR)
++			continue;
++		if (written <= 0)
++			return false;
++		offset += static_cast<size_t>(written);
++	}
++	return true;
++}
++
++bool atomicWrite(const std::string& data)
++{
++	const int directoryFd = open(SESSION_DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
++	if (directoryFd < 0)
++	{
++		LOG(LogWarning) << "RG52 session registry: cannot open runtime directory: " << strerror(errno);
++		return false;
++	}
++	if (!validSessionDirectory(directoryFd))
++	{
++		LOG(LogWarning) << "RG52 session registry: runtime directory ownership or mode is invalid";
++		close(directoryFd);
++		return false;
++	}
++
++	const std::string tempName = std::string(".session.json.tmp.") + std::to_string(getpid()) + "." +
++		std::to_string(monotonicTimeNs());
++	int tempFd = openat(directoryFd, tempName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
++	bool success = tempFd >= 0;
++	if (!success)
++		LOG(LogWarning) << "RG52 session registry: cannot create temp record: " << strerror(errno);
++	if (success && (fchmod(tempFd, 0600) != 0 || !writeAll(tempFd, data) || fsync(tempFd) != 0))
++	{
++		LOG(LogWarning) << "RG52 session registry: temp record write failed: " << strerror(errno);
++		success = false;
++	}
++	if (tempFd >= 0 && close(tempFd) != 0)
++		success = false;
++
++	if (success && renameat(directoryFd, tempName.c_str(), directoryFd, SESSION_FILE) != 0)
++	{
++		LOG(LogWarning) << "RG52 session registry: atomic rename failed: " << strerror(errno);
++		success = false;
++	}
++	if (success && fsync(directoryFd) != 0)
++	{
++		LOG(LogWarning) << "RG52 session registry: directory sync failed: " << strerror(errno);
++		success = false;
++	}
++	if (!success)
++	{
++		unlinkat(directoryFd, tempName.c_str(), 0);
++		removeOldRecord(directoryFd);
++	}
++	close(directoryFd);
++	return success;
++}
++#else
++bool atomicWrite(const std::string&)
++{
++	return false;
++}
++#endif
++
++SessionRecord makeBaseRecord()
++{
++	SessionRecord record;
++	record.frontendPid = 0;
++	record.frontendStartTicks = 0;
++	record.sessionId = readFirstLine("/proc/sys/kernel/random/uuid");
++	record.bootId = readFirstLine("/proc/sys/kernel/random/boot_id");
++	record.frontendPid =
++#ifdef __linux__
++		static_cast<int>(getpid());
++#else
++		0;
++#endif
++	readFrontendStartTicks(record.frontendStartTicks);
++	return record;
++}
++
++void publish(const SessionRecord& record, const std::string& state, int commandStatus, bool includeSession)
++{
++	if (record.bootId.empty() || record.frontendPid <= 0 || record.frontendStartTicks == 0 ||
++	    record.sessionId.empty())
++	{
++		LOG(LogWarning) << "RG52 session registry: required session identity is unavailable";
++#ifdef __linux__
++		const int directoryFd = open(SESSION_DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
++		removeOldRecord(directoryFd);
++		if (directoryFd >= 0) close(directoryFd);
++#endif
++		return;
++	}
++	const std::string data = serialize(record, state, commandStatus, includeSession);
++	if (!atomicWrite(data))
++	{
++		// atomicWrite removes a stale record whenever the configured directory is accessible.
++		LOG(LogWarning) << "RG52 session registry: transition to " << state << " was not published";
++	}
++}
++}
++
++SessionRecord makeSessionRecord(const std::string& sourceSystem,
++	const std::string& gameIdentity, const std::string& gameName,
++	const std::vector<int>& platformIds, const std::string& emulator,
++	const std::string& core, const std::string& command)
++{
++	SessionRecord record = makeBaseRecord();
++	record.sourceSystem = sourceSystem;
++	record.gameIdentity = gameIdentity;
++	record.gameName = gameName;
++	record.platformIds = platformIds;
++	record.emulator = emulator;
++	record.core = core;
++	record.backend = emulator.empty() ? "native" : emulator;
++	record.backendKind = emulator.empty() ? "native" : "emulator";
++	record.commandDigest = "md5:" + md5(command);
++	return record;
++}
++
++void publishFrontend()
++{
++	const SessionRecord record = makeBaseRecord();
++	publish(record, "frontend", 0, false);
++}
++
++void publishLaunching(const SessionRecord& record)
++{
++	publish(record, "launching", 0, true);
++}
++
++void publishCommandRunning(const SessionRecord& record)
++{
++	publish(record, "command_running", 0, true);
++}
++
++void publishReturning(const SessionRecord& record, int commandStatus)
++{
++	publish(record, "returning", commandStatus, true);
++}
++
++void publishFrontendAfterSession()
++{
++	publishFrontend();
++}
++}
+diff --git a/es-app/src/RG52SessionRegistry.h b/es-app/src/RG52SessionRegistry.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..aca9496a424b8dd3a804994e236703c265bc369e
+--- /dev/null
++++ b/es-app/src/RG52SessionRegistry.h
+@@ -0,0 +1,39 @@
++#pragma once
++#ifndef ES_APP_RG52_SESSION_REGISTRY_H
++#define ES_APP_RG52_SESSION_REGISTRY_H
++
++#include <string>
++#include <vector>
++
++namespace RG52SessionRegistry
++{
++struct SessionRecord
++{
++	std::string sessionId;
++	std::string bootId;
++	int frontendPid;
++	unsigned long long frontendStartTicks;
++	std::string sourceSystem;
++	std::string gameIdentity;
++	std::string gameName;
++	std::vector<int> platformIds;
++	std::string emulator;
++	std::string core;
++	std::string backend;
++	std::string backendKind;
++	std::string commandDigest;
++};
++
++SessionRecord makeSessionRecord(const std::string& sourceSystem,
++	const std::string& gameIdentity, const std::string& gameName,
++	const std::vector<int>& platformIds, const std::string& emulator,
++	const std::string& core, const std::string& command);
++
++void publishFrontend();
++void publishLaunching(const SessionRecord& record);
++void publishCommandRunning(const SessionRecord& record);
++void publishReturning(const SessionRecord& record, int commandStatus);
++void publishFrontendAfterSession();
++}
++
++#endif // ES_APP_RG52_SESSION_REGISTRY_H
+diff --git a/es-app/src/main.cpp b/es-app/src/main.cpp
+index eef2ed643ac618287742c8d0382e3015fc845faf..014ee0ec2af67246af1a6b999a562d725f25fb03 100644
+--- a/es-app/src/main.cpp
++++ b/es-app/src/main.cpp
+@@ -12,6 +12,7 @@
+ #include "InputManager.h"
+ #include "InputConfig.h"
+ #include "Log.h"
++#include "RG52SessionRegistry.h"
+ #include "MameNames.h"
+ #include "platform.h"
+ #include "PowerSaver.h"
+@@ -488,6 +489,7 @@ int main(int argc, char* argv[])
+ 	VideoVlcComponent::init();
+ 	MameNames::init();
+ 	window.pushGui(ViewController::get());
++	RG52SessionRegistry::publishFrontend();
+ 	window.setQuickMenuCallback([&window] {
+ 		if (window.peekGui() == ViewController::get())
+ 			window.pushGui(new GuiQuickMenu(&window));
